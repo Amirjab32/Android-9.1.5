@@ -1,0 +1,175 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Dependencies & Setup Capacitor
+        run: |
+          npm install
+
+      - name: Build Web Assets
+        run: |
+          npm run build
+
+      - name: Initialize Capacitor and Sync Android
+        run: |
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
+            npx cap init "MyApp" "com.example.myapp" --web-dir "."
+          fi
+          npx cap add android || true
+          npx cap sync android
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: android
+
+      - name: Configure Gradle Maven Central Mirror
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+          def isMirrorRepo = { repo ->
+              repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository &&
+              repo.url != null &&
+              repo.url.toString().replaceAll('/+$', '') == mirrorUrl.replaceAll('/+$', '')
+          }
+
+          def isMavenCentralRepo = { repo ->
+              if (!(repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) || repo.url == null) {
+                  return false
+              }
+              def u = repo.url.toString().toLowerCase()
+              return u.contains('repo.maven.apache.org') || u.contains('repo1.maven.org')
+          }
+
+          def isGoogleRepo = { repo ->
+              if (!(repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) || repo.url == null) {
+                  return false
+              }
+              return repo.url.toString().toLowerCase().contains('dl.google.com')
+          }
+
+          def ensureMirrorBeforeCentral = { repos, boolean isPluginManagement ->
+              if (repos == null) return
+              if (isPluginManagement && repos.isEmpty()) {
+                  repos.google()
+                  repos.maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = mirrorUrl
+                  }
+                  repos.gradlePluginPortal()
+                  repos.mavenCentral()
+                  return
+              }
+              if (repos.any { isMirrorRepo(it) }) {
+                  return
+              }
+              def existing = repos.toList()
+              repos.clear()
+              boolean inserted = false
+              boolean hasCentral = existing.any { isMavenCentralRepo(it) }
+              existing.each { repo ->
+                  if (!inserted && isMavenCentralRepo(repo)) {
+                      repos.maven {
+                          name = 'GoogleMavenCentralMirror'
+                          url = mirrorUrl
+                      }
+                      inserted = true
+                  }
+                  repos.add(repo)
+                  if (!inserted && !hasCentral && isGoogleRepo(repo)) {
+                      repos.maven {
+                          name = 'GoogleMavenCentralMirror'
+                          url = mirrorUrl
+                      }
+                      inserted = true
+                  }
+              }
+              if (!inserted) {
+                  repos.maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = mirrorUrl
+                  }
+              }
+          }
+
+          boolean failOnProjectRepos = false
+
+          gradle.settingsEvaluated { settings ->
+              try {
+                  def mode = settings.dependencyResolutionManagement.repositoriesMode.get()
+                  failOnProjectRepos = (mode.name() == 'FAIL_ON_PROJECT_REPOS')
+              } catch (Throwable ignored) {
+                  failOnProjectRepos = false
+              }
+              ensureMirrorBeforeCentral(settings.pluginManagement.repositories, true)
+              if (!settings.dependencyResolutionManagement.repositories.isEmpty()) {
+                  ensureMirrorBeforeCentral(settings.dependencyResolutionManagement.repositories, false)
+              }
+          }
+
+          allprojects { proj ->
+              proj.buildscript {
+                  repositories {
+                      google()
+                      maven {
+                          name = 'InitGoogleMavenCentralMirror'
+                          url = mirrorUrl
+                      }
+                  }
+              }
+              if (!failOnProjectRepos) {
+                  proj.repositories {
+                      google()
+                      maven {
+                          name = 'InitGoogleMavenCentralMirror'
+                          url = mirrorUrl
+                      }
+                  }
+                  proj.afterEvaluate {
+                      ensureMirrorBeforeCentral(proj.repositories, false)
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Android Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --max-workers=2
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-Debug-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
